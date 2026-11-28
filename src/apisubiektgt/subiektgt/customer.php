@@ -43,33 +43,47 @@ class Customer extends SubiektObj
             }
         }
 
-        // czyszczenie nipu ze znaków
-        $clean_tax_id = preg_replace('/([  \-])/', '', $this->tax_id);
-        // usuń kod kraju jeśli istnieje (np. PL)
-        $clean_tax_id_no_country = preg_replace('/^[A-Z]{2}/', '', $clean_tax_id);
-        // wersja z możliwą spacją po kodzie kraju (np. "PL 1234567890")
-        $tax_id_with_space = preg_replace('/^([A-Z]{2})/', '$1 ', $clean_tax_id);
-        
-        // Próby znalezienia klienta po różnych wariantach NIPu
-        if ($this->is_company && $clean_tax_id_no_country != '') {
-            if ($subiektGt->Kontrahenci->Istnieje($clean_tax_id_no_country)) {
-                $this->customerGt = $subiektGt->Kontrahenci->Wczytaj($clean_tax_id_no_country);
-                $this->getGtObject();
-                $this->is_exists = true;
-            } elseif ($subiektGt->Kontrahenci->Istnieje($clean_tax_id)) {
-                $this->customerGt = $subiektGt->Kontrahenci->Wczytaj($clean_tax_id);
-                $this->getGtObject();
-                $this->is_exists = true;
-            } elseif ($subiektGt->Kontrahenci->Istnieje($tax_id_with_space)) {
-                $this->customerGt = $subiektGt->Kontrahenci->Wczytaj($tax_id_with_space);
-                $this->getGtObject();
-                $this->is_exists = true;
+        // Polski NIP zostaje 10 cyframi (prefiks PL jest zdejmowany).
+        // Zagraniczny VAT (CZ, DE, …) szukamy najpierw w całości, z prefiksem kraju —
+        // tak jest zapisany kontrahent w Subiekcie. Sam numer bez prefiksu potrafi
+        // trafić w osobę utworzoną wcześniej (np. „Główny Kontakt”).
+        list($clean_tax_id, $country, $tax_number) = $this->splitTaxId($this->tax_id);
+        $is_foreign_vat = ($country !== '' && $country !== 'PL' && $tax_number !== '');
+        if ($is_foreign_vat) {
+            $this->is_company = true;
+            $this->tax_id = $clean_tax_id;
+        }
+
+        $lookup_keys = array();
+        if ($is_foreign_vat) {
+            $lookup_keys[] = $clean_tax_id;
+            $lookup_keys[] = $country . ' ' . $tax_number;
+        } elseif ($tax_number !== '') {
+            $lookup_keys[] = $tax_number;
+            if ($clean_tax_id !== '' && $clean_tax_id !== $tax_number) {
+                $lookup_keys[] = $clean_tax_id;
+                $lookup_keys[] = $country . ' ' . $tax_number;
             }
         }
 
-        // szukanie klienta po ref_id narazie rezygnujemy z tego
-        if (!$this->customerGt && $this->ref_id && $subiektGt->Kontrahenci->Istnieje($this->ref_id)) {
-            $this->customerGt = $subiektGt->Kontrahenci->Wczytaj($this->ref_id);
+        if ($this->is_company && !empty($lookup_keys)) {
+            Logger::getInstance()->log(
+                'api',
+                'Szukam kontrahenta po NIP: ' . implode(' | ', $lookup_keys)
+                    . ($is_foreign_vat ? ' (zagraniczny VAT, prefiks ' . $country . ')' : ' (NIP bez prefiksu kraju)'),
+                __CLASS__ . '->' . __FUNCTION__,
+                __LINE__
+            );
+            $this->loadCustomerByKeys($subiektGt, $lookup_keys);
+        }
+
+        // ref_id = symbol. Dla zagranicznego VAT nie wolno wpaść w symbol równy
+        // samemu numerowi (bez prefiksu) — to zwykle zła osoba, nie firma.
+        $ref_id = trim((string)$this->ref_id);
+        $ref_norm = strtoupper(preg_replace('/[\s\-]/', '', $ref_id));
+        $ref_is_bare_foreign_number = $is_foreign_vat && $ref_norm === $tax_number;
+        if (!$this->customerGt && $ref_id !== '' && !$ref_is_bare_foreign_number && $subiektGt->Kontrahenci->Istnieje($ref_id)) {
+            $this->customerGt = $subiektGt->Kontrahenci->Wczytaj($ref_id);
             $this->getGtObject();
             $this->is_exists = true;
         }
@@ -129,9 +143,130 @@ class Customer extends SubiektObj
         }
     }
 
+    /**
+     * @return array{0:string,1:string,2:string} clean, country, number
+     */
+    protected function splitTaxId($taxId)
+    {
+        $clean = strtoupper(preg_replace('/[\s\-]/', '', (string)$taxId));
+        if (preg_match('/^([A-Z]{2})([A-Z0-9]+)$/', $clean, $m)) {
+            return array($clean, $m[1], $m[2]);
+        }
+        return array($clean, '', $clean);
+    }
+
+    protected function loadCustomerByKeys($subiektGt, array $keys)
+    {
+        foreach ($keys as $key) {
+            $key = trim((string)$key);
+            if ($key === '') {
+                continue;
+            }
+            try {
+                if ($subiektGt->Kontrahenci->Istnieje($key)) {
+                    $loaded = $subiektGt->Kontrahenci->Wczytaj($key);
+                    if ($loaded) {
+                        $this->customerGt = $loaded;
+                        $this->getGtObject();
+                        $this->is_exists = true;
+                        Logger::getInstance()->log(
+                            'api',
+                            'Kontrahent znaleziony po symbolu: ' . $key . ', NIP=' . $this->tax_id,
+                            __CLASS__ . '->' . __FUNCTION__,
+                            __LINE__
+                        );
+                        return true;
+                    }
+                }
+            } catch (\Throwable $e) {
+                Logger::getInstance()->log(
+                    'api',
+                    'Istnieje/Wczytaj(' . $key . ') nieudane: ' . $e->getMessage(),
+                    __CLASS__ . '->' . __FUNCTION__,
+                    __LINE__
+                );
+            }
+        }
+
+        $symbol = $this->findSymbolByTaxKeys($keys);
+        if ($symbol === null || $symbol === '') {
+            return false;
+        }
+        try {
+            if (!$subiektGt->Kontrahenci->Istnieje($symbol)) {
+                return false;
+            }
+            $loaded = $subiektGt->Kontrahenci->Wczytaj($symbol);
+            if (!$loaded) {
+                return false;
+            }
+            $this->customerGt = $loaded;
+            $this->getGtObject();
+            $this->is_exists = true;
+            Logger::getInstance()->log(
+                'api',
+                'Kontrahent znaleziony po NIP w SQL, symbol=' . $symbol . ', NIP=' . $this->tax_id,
+                __CLASS__ . '->' . __FUNCTION__,
+                __LINE__
+            );
+            return true;
+        } catch (\Throwable $e) {
+            Logger::getInstance()->log(
+                'api',
+                'Wczytaj po SQL (' . $symbol . ') nieudane: ' . $e->getMessage(),
+                __CLASS__ . '->' . __FUNCTION__,
+                __LINE__
+            );
+            return false;
+        }
+    }
+
+    protected function findSymbolByTaxKeys(array $keys)
+    {
+        $in = array();
+        foreach ($keys as $key) {
+            $key = strtoupper(preg_replace('/[\s\-]/', '', (string)$key));
+            if ($key === '' || !preg_match('/^[A-Z0-9]+$/', $key)) {
+                continue;
+            }
+            $in[$key] = "'" . $key . "'";
+        }
+        if (!$in) {
+            return null;
+        }
+        $list = implode(',', $in);
+        $sql = "SELECT TOP 1 kh_Symbol
+            FROM vwKlienci
+            WHERE REPLACE(REPLACE(UPPER(LTRIM(RTRIM(ISNULL(adr_NIP, '')))), ' ', ''), '-', '') IN ($list)
+               OR REPLACE(REPLACE(UPPER(LTRIM(RTRIM(ISNULL(kh_Symbol, '')))), ' ', ''), '-', '') IN ($list)
+            ORDER BY CASE WHEN ISNULL(kh_Typ, 0) = 2 THEN 1 ELSE 0 END, kh_Id";
+        try {
+            $rows = MSSql::getInstance()->query($sql);
+        } catch (\Throwable $e) {
+            Logger::getInstance()->log(
+                'api',
+                'Szukanie kontrahenta po NIP w SQL nieudane: ' . $e->getMessage(),
+                __CLASS__ . '->' . __FUNCTION__,
+                __LINE__
+            );
+            return null;
+        }
+        if (empty($rows[0]['kh_Symbol'])) {
+            return null;
+        }
+        return trim((string)$rows[0]['kh_Symbol']);
+    }
+
     protected function setGtObject()
     {
-        if ($this->is_company && strlen((string)$this->tax_id) >= 10) {
+        list($clean_tax_id, $country, $tax_number) = $this->splitTaxId($this->tax_id);
+        $is_foreign_vat = ($country !== '' && $country !== 'PL' && $tax_number !== '');
+        if ($is_foreign_vat) {
+            $this->tax_id = $clean_tax_id;
+            $this->is_company = true;
+        }
+
+        if ($this->is_company && (strlen((string)$this->tax_id) >= 10 || $is_foreign_vat)) {
             if (strlen($this->company_name) == 0) {
                 throw new Exception('Nie można utworzyć klienta brak jego nazwy!');
             }
