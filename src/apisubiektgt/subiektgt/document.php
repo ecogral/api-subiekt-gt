@@ -22,6 +22,12 @@ class Document extends SubiektObj
     protected $customer = array();
     protected $doc_ref = '';
     protected $amount = 0;
+    /** dok_Waluta. Puste w bazie traktujemy jako PLN. */
+    protected $currency = 'PLN';
+    /** dok_WalutaKurs — ile PLN za 1 jednostkę waluty. */
+    protected $exchange_rate = 1;
+    /** Suma brutto w walucie dokumentu. amount zostaje w PLN. */
+    protected $amount_in_currency = 0;
     protected $state = -1;
     protected $date_of_delivery = '';
     protected $doc_type = '';
@@ -833,6 +839,17 @@ class Document extends SubiektObj
         $this->state = $o['dok_Status'];
         $statusEx = (int) ($o['dok_StatusEx'] ?? 0);
         $this->amount = $o['dok_WartBrutto'];
+        $this->currency = strtoupper(trim((string) ($o['dok_Waluta'] ?? '')));
+        if ($this->currency === '') {
+            $this->currency = 'PLN';
+        }
+        $this->exchange_rate = (float) ($o['dok_WalutaKurs'] ?? 0);
+        if ($this->exchange_rate <= 0) {
+            $this->exchange_rate = 1;
+        }
+        $this->amount_in_currency = $this->currency !== 'PLN'
+            ? round(((float) $this->amount) / $this->exchange_rate, 2)
+            : (float) $this->amount;
         $this->date_of_delivery = $o['dok_TerminRealizacji'];
         $this->order_processing = $o['dok_PrzetworzonoZKwZD'];
         if (is_null($this->id_gr_flag)) {
@@ -859,12 +876,19 @@ class Document extends SubiektObj
 
         $products = $this->getPositionsByOrderId($this->gt_id);
         foreach ($products as $p) {
+            $priceInCurrency = (float) ($p['ob_CenaWaluta'] ?? 0);
+            if ($this->currency === 'PLN' || $priceInCurrency <= 0) {
+                $priceInCurrency = (float) $p['ob_CenaNetto'];
+            }
             $p_a = array('name' => $positions[$p['ob_Id']]['name'],
                 'code' => $positions[$p['ob_Id']]['code'],
                 'qty' => $p['ob_Ilosc'],
                 'price' => $p['ob_WartBrutto'],
                 'price_net' => $p['ob_CenaNetto'],
                 'price_gross' => $p['ob_CenaBrutto'],
+                'price_pln' => $p['ob_CenaNetto'],
+                'price_in_currency' => $priceInCurrency,
+                'vat_rate' => isset($p['ob_VatProc']) ? (float) $p['ob_VatProc'] : null,
                 'total_net' => $p['ob_WartNetto'],
                 'total_gross' => $p['ob_WartBrutto']);
             if ((int) $this->doc_type_id === 16) {
@@ -902,7 +926,7 @@ class Document extends SubiektObj
     protected function getPositionsByOrderId($id)
     {
         try {
-            $sql = "SELECT ob_Id, ob_Ilosc, ob_CenaNetto, ob_CenaBrutto, ob_WartNetto, ob_WartBrutto FROM dok_Pozycja
+            $sql = "SELECT ob_Id, ob_Ilosc, ob_CenaNetto, ob_CenaBrutto, ob_CenaWaluta, ob_VatProc, ob_WartNetto, ob_WartBrutto FROM dok_Pozycja
 			       WHERE ob_DokHanId = {$id}";
             $data = MSSql::getInstance()->query($sql);
             return is_array($data) ? $data : [];

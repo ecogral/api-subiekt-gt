@@ -47,12 +47,33 @@ class Order extends SubiektObj
     protected $status_ex = 0;
     protected $fully_realized = false;
     protected $issue_documents = array();
+    /** Symbol waluty dokumentu (dok_Waluta). Puste w żądaniu = nie ruszaj waluty. */
+    protected $currency = '';
+    /** Kurs: ile PLN za 1 jednostkę waluty (dok_WalutaKurs). */
+    protected $exchange_rate = 0;
+    /** Suma brutto w walucie dokumentu. amount / order_amount zostaje w PLN. */
+    protected $amount_in_currency = 0;
+    /** ob_CenaNetto i price_net są zawsze w PLN, także na ZK w euro. */
+    protected $price_net_currency = 'PLN';
+    protected $vatRateById = null;
+    protected $vatIdBySymbol = null;
+    protected $vat_rate = null;
+    protected $vat_symbol = null;
 
 
     public function __construct($subiektGt, $orderDetail = array())
     {
         parent::__construct($subiektGt, $orderDetail);
-        $this->excludeAttr(array('orderGt', 'orderDetail', 'pay_type', 'create_product_if_not_exists'));
+        $this->excludeAttr(array(
+            'orderGt',
+            'orderDetail',
+            'pay_type',
+            'create_product_if_not_exists',
+            'vatRateById',
+            'vatIdBySymbol',
+            'vat_rate',
+            'vat_symbol',
+        ));
 
         if ($this->order_ref != '') {
             $exists = $subiektGt->SuDokumentyManager->Istnieje($this->order_ref);
@@ -93,9 +114,13 @@ class Order extends SubiektObj
         }
 
         $position->IloscJm = intval($product['qty']);
-        $position->WartoscBruttoPoRabacie = floatval($product['price']) * intval($product['qty']);
-        if (isset($product['price_before_discount']) && floatval($product['price_before_discount']) > 0) {
-            $position->WartoscBruttoPrzedRabatem = floatval($product['price_before_discount']) * intval($product['qty']);
+        if ($this->pricesAreInDocumentCurrency()) {
+            $this->applyForeignCurrencyPositionPrice($position, $product);
+        } else {
+            $position->WartoscBruttoPoRabacie = floatval($product['price']) * intval($product['qty']);
+            if (isset($product['price_before_discount']) && floatval($product['price_before_discount']) > 0) {
+                $position->WartoscBruttoPrzedRabatem = floatval($product['price_before_discount']) * intval($product['qty']);
+            }
         }
         Logger::getInstance()->log('api', 'addPosition: pozycja ustawiona code=' . $code, __CLASS__ . '->' . __FUNCTION__, __LINE__);
         return $position;
@@ -108,10 +133,244 @@ class Order extends SubiektObj
     {
         $qty = intval($product['qty']);
         $position->IloscJm = $qty;
+        if ($this->pricesAreInDocumentCurrency()) {
+            $this->applyForeignCurrencyPositionPrice($position, $product);
+            return;
+        }
         $position->WartoscBruttoPoRabacie = floatval($product['price']) * $qty;
         if (isset($product['price_before_discount']) && floatval($product['price_before_discount']) > 0) {
             $position->WartoscBruttoPrzedRabatem = floatval($product['price_before_discount']) * $qty;
         }
+    }
+
+    /**
+     * Waluta z żądania. null = pola nie było, dokument zostaje jak dotychczas.
+     *
+     * @return string|null
+     */
+    protected function requestedCurrency()
+    {
+        if (!is_array($this->orderDetail) || !array_key_exists('currency', $this->orderDetail)) {
+            return null;
+        }
+        $currency = strtoupper(trim((string) $this->orderDetail['currency']));
+        if ($currency === 'ZL' || $currency === 'ZŁ' || $currency === 'PL') {
+            $currency = 'PLN';
+        }
+        return $currency === '' ? null : $currency;
+    }
+
+    /**
+     * Ceny products[].price są w walucie dokumentu (nie w PLN).
+     */
+    protected function pricesAreInDocumentCurrency()
+    {
+        $currency = $this->requestedCurrency();
+        return $currency !== null && $currency !== 'PLN';
+    }
+
+    /**
+     * Ustaw walutę ZK zanim powstanie pierwsza pozycja.
+     * Sprawdzone na Sferze: WalutaSymbol + WalutaKurs, potem CenaNettoPrzedRabatem
+     * ląduje w ob_CenaWaluta, a ob_CenaNetto = cena × kurs (PLN).
+     */
+    protected function applyDocumentCurrency()
+    {
+        $currency = $this->requestedCurrency();
+        if ($currency === null || !$this->orderGt) {
+            return;
+        }
+
+        if ($currency === 'PLN') {
+            $this->orderGt->WalutaSymbol = 'PLN';
+            $this->orderGt->WalutaKurs = 1;
+            $this->currency = 'PLN';
+            $this->exchange_rate = 1;
+            Logger::getInstance()->log('api', 'Waluta dokumentu: PLN kurs=1', __CLASS__ . '->' . __FUNCTION__, __LINE__);
+            return;
+        }
+
+        $safe = str_replace("'", "''", $currency);
+        $rows = MSSql::getInstance()->query(
+            "SELECT TOP 1 RTRIM(wl_Symbol) AS wl_Symbol, wl_LiczbaJednostek
+             FROM sl_Waluta
+             WHERE RTRIM(wl_Symbol) = '{$safe}' AND wl_Aktywna = 1"
+        );
+        if (empty($rows)) {
+            throw new Exception('Nieznana lub nieaktywna waluta: ' . $currency);
+        }
+
+        $rate = 0.0;
+        if (isset($this->orderDetail['exchange_rate'])) {
+            $rate = (float) str_replace(',', '.', (string) $this->orderDetail['exchange_rate']);
+        }
+        if ($rate <= 0) {
+            $units = (int) ($rows[0]['wl_LiczbaJednostek'] ?? 1);
+            throw new Exception(
+                'Dla waluty ' . $currency . ' podaj exchange_rate (ile PLN za ' . max(1, $units) . ' ' . $currency . ').'
+            );
+        }
+
+        $this->orderGt->WalutaSymbol = $currency;
+        $this->orderGt->WalutaKurs = $rate;
+        $units = (int) ($rows[0]['wl_LiczbaJednostek'] ?? 1);
+        if ($units > 1) {
+            try {
+                $this->orderGt->WalutaLiczbaJednostek = $units;
+            } catch (\Exception $e) {
+                Logger::getInstance()->log(
+                    'api',
+                    'WalutaLiczbaJednostek=' . $units . ' nieustawione: ' . $e->getMessage(),
+                    __CLASS__ . '->' . __FUNCTION__,
+                    __LINE__
+                );
+            }
+        }
+
+        $this->currency = $currency;
+        $this->exchange_rate = $rate;
+        Logger::getInstance()->log(
+            'api',
+            'Waluta dokumentu: ' . $currency . ' kurs=' . $rate,
+            __CLASS__ . '->' . __FUNCTION__,
+            __LINE__
+        );
+    }
+
+    protected function loadVatCatalog()
+    {
+        if (is_array($this->vatIdBySymbol)) {
+            return;
+        }
+        $this->vatRateById = array();
+        $this->vatIdBySymbol = array();
+        $rows = MSSql::getInstance()->query('SELECT vat_Id, vat_Symbol, vat_Stawka FROM sl_StawkaVAT');
+        foreach ($rows as $row) {
+            $id = (int) $row['vat_Id'];
+            $symbol = strtolower(trim((string) $row['vat_Symbol']));
+            $this->vatRateById[$id] = (float) $row['vat_Stawka'];
+            if ($symbol !== '' && !isset($this->vatIdBySymbol[$symbol])) {
+                $this->vatIdBySymbol[$symbol] = $id;
+            }
+        }
+    }
+
+    /**
+     * Stawka z pozycji albo z nagłówka zamówienia. null = zostaw VAT karty towaru.
+     *
+     * @param array $product
+     * @return int|null
+     */
+    protected function resolvePositionVatId(array $product)
+    {
+        $symbol = '';
+        if (isset($product['vat_symbol']) && trim((string) $product['vat_symbol']) !== '') {
+            $symbol = strtolower(trim((string) $product['vat_symbol']));
+        } elseif (isset($this->orderDetail['vat_symbol']) && trim((string) $this->orderDetail['vat_symbol']) !== '') {
+            $symbol = strtolower(trim((string) $this->orderDetail['vat_symbol']));
+        }
+
+        if ($symbol === '') {
+            $rate = null;
+            if (array_key_exists('vat_rate', $product) && $product['vat_rate'] !== '' && $product['vat_rate'] !== null) {
+                $rate = (float) str_replace(',', '.', (string) $product['vat_rate']);
+            } elseif (isset($this->orderDetail['vat_rate']) && $this->orderDetail['vat_rate'] !== '' && $this->orderDetail['vat_rate'] !== null) {
+                $rate = (float) str_replace(',', '.', (string) $this->orderDetail['vat_rate']);
+            }
+            if ($rate === null) {
+                return null;
+            }
+            $symbol = abs($rate) < 0.00001
+                ? '0'
+                : rtrim(rtrim(number_format($rate, 2, '.', ''), '0'), '.');
+        }
+
+        // Na części baz „np” nie ma osobnej stawki. 0% jest tym, czego używają istniejące ZK w euro.
+        if ($symbol === 'np' || $symbol === 'nie podlega') {
+            $symbol = '0';
+        }
+
+        $this->loadVatCatalog();
+        if (!isset($this->vatIdBySymbol[$symbol])) {
+            throw new Exception('Nieznana stawka VAT: ' . $symbol);
+        }
+        return (int) $this->vatIdBySymbol[$symbol];
+    }
+
+    /**
+     * Cena z żądania jest kwotą brutto w walucie dokumentu.
+     * Przy VAT 0% brutto = netto, więc cena jednostkowa trafia w CenaNettoPrzedRabatem
+     * i po zapisie widać ją jako ob_CenaWaluta, a nie pomnożoną przez kurs.
+     *
+     * @param mixed $position
+     * @param array $product
+     */
+    protected function applyForeignCurrencyPositionPrice($position, array $product)
+    {
+        $qty = intval($product['qty']);
+        if ($qty === 0) {
+            $qty = 1;
+        }
+        $unit = floatval($product['price']);
+        $vatId = $this->resolvePositionVatId($product);
+        if ($vatId !== null) {
+            $position->VatId = $vatId;
+        }
+
+        $this->loadVatCatalog();
+        $zeroVat = $vatId !== null && (float) ($this->vatRateById[$vatId] ?? 0) <= 0.00001;
+        if ($zeroVat) {
+            $position->CenaNettoPrzedRabatem = $unit;
+            if (isset($product['price_before_discount']) && floatval($product['price_before_discount']) > 0) {
+                $position->CenaBruttoPrzedRabatem = floatval($product['price_before_discount']);
+            }
+        }
+
+        $position->WartoscBruttoPoRabacie = $unit * $qty;
+        if (isset($product['price_before_discount']) && floatval($product['price_before_discount']) > 0) {
+            $position->WartoscBruttoPrzedRabatem = floatval($product['price_before_discount']) * $qty;
+        }
+    }
+
+    /**
+     * @param array $result
+     * @return array
+     */
+    protected function appendCurrencyFields(array $result)
+    {
+        $result['currency'] = $this->currency !== '' ? $this->currency : 'PLN';
+        $result['exchange_rate'] = (float) $this->exchange_rate;
+        $result['amount_in_currency'] = (float) $this->amount_in_currency;
+        $result['price_net_currency'] = 'PLN';
+        return $result;
+    }
+
+    /**
+     * amount jest w PLN (dok_WartBrutto). amount_in_currency jest w walucie dokumentu.
+     *
+     * @param mixed $currency
+     * @param mixed $rate
+     * @param mixed $amountPln
+     * @return array
+     */
+    protected function currencyListFields($currency, $rate, $amountPln)
+    {
+        $currency = strtoupper(trim((string) $currency));
+        if ($currency === '') {
+            $currency = 'PLN';
+        }
+        $rate = (float) $rate;
+        if ($rate <= 0) {
+            $rate = 1.0;
+        }
+        $amountPln = (float) $amountPln;
+
+        return array(
+            'currency' => $currency,
+            'exchange_rate' => $rate,
+            'amount_in_currency' => $currency !== 'PLN' ? round($amountPln / $rate, 2) : $amountPln,
+            'price_net_currency' => 'PLN',
+        );
     }
 
     /**
@@ -175,7 +434,17 @@ class Order extends SubiektObj
                     } else {
                         $this->orderGt->Pozycje->Element($idx)->Usun();
                     }
-                    Logger::getInstance()->log('api', 'syncPositions: Usun(' . $idx . ') OK, Liczba()=' . $this->orderGt->Pozycje->Liczba(), __CLASS__ . '->' . __FUNCTION__, __LINE__);
+                    $left = (int) $this->orderGt->Pozycje->Liczba();
+                    Logger::getInstance()->log('api', 'syncPositions: Usun(' . $idx . ') OK, Liczba()=' . $left, __CLASS__ . '->' . __FUNCTION__, __LINE__);
+                    if ($left === 0 && count($requestedByCode) > 0) {
+                        Logger::getInstance()->log(
+                            'api',
+                            'syncPositions: dokument bez pozycji — zapis po dodaniu nowych linii',
+                            __CLASS__ . '->' . __FUNCTION__,
+                            __LINE__
+                        );
+                        continue;
+                    }
                     $this->orderGt->Przelicz();
                     $this->orderGt->Zapisz();
                     Logger::getInstance()->log('api', 'syncPositions: po Usun Przelicz+Zapisz OK', __CLASS__ . '->' . __FUNCTION__, __LINE__);
@@ -384,6 +653,20 @@ class Order extends SubiektObj
         }
         $this->issue_documents = self::getIssueRefsForOrder($this->order_ref, (int) $this->gt_id);
         $this->amount = $o['dok_WartBrutto'] ?? 0;
+        $this->currency = strtoupper(trim((string) ($o['dok_Waluta'] ?? '')));
+        if ($this->currency === '') {
+            $this->currency = 'PLN';
+        }
+        $this->exchange_rate = (float) ($o['dok_WalutaKurs'] ?? 0);
+        if ($this->exchange_rate <= 0) {
+            $this->exchange_rate = 1;
+        }
+        $this->price_net_currency = 'PLN';
+        if ($this->currency !== 'PLN') {
+            $this->amount_in_currency = round(((float) $this->amount) / $this->exchange_rate, 2);
+        } else {
+            $this->amount_in_currency = (float) $this->amount;
+        }
         $this->projected_value = $o['dok_WartMag'] ?? 0;
         $this->projected_profit = $o['dok_PrognozowanyZysk'] ?? (($o['dok_WartTwNetto'] ?? 0) - ($o['dok_WartMag'] ?? 0));
         $this->date_of_delivery = $o['dok_TerminRealizacji'] ?? null;
@@ -410,12 +693,19 @@ class Order extends SubiektObj
 
         $products = $this->getPositionsByOrderId($this->gt_id);
         foreach ($products as $p) {
+            $priceInCurrency = (float) ($p['ob_CenaWaluta'] ?? 0);
+            if ($this->currency === 'PLN' || $priceInCurrency <= 0) {
+                $priceInCurrency = (float) $p['ob_CenaNetto'];
+            }
             $p_a = array('name' => $positions[$p['ob_Id']]['name'],
                 'code' => $positions[$p['ob_Id']]['code'],
                 'qty' => $p['ob_Ilosc'],
                 'price' => $p['ob_CenaNetto'],
                 'price_net' => $p['ob_CenaNetto'],
                 'price_gross' => $p['ob_CenaBrutto'],
+                'price_pln' => $p['ob_CenaNetto'],
+                'price_in_currency' => $priceInCurrency,
+                'vat_rate' => isset($p['ob_VatProc']) ? (float) $p['ob_VatProc'] : null,
                 'total_net' => $p['ob_WartNetto'],
                 'total_gross' => $p['ob_WartBrutto']);
             $comPos = isset($comPositionsById[(int) $p['ob_Id']]) ? $comPositionsById[(int) $p['ob_Id']] : null;
@@ -429,6 +719,7 @@ class Order extends SubiektObj
     {
         $sql = "SELECT d.dok_Id, d.dok_NrPelnyOryg, d.dok_Uwagi, d.dok_UwagiExt, d.dok_NrPelny, d.dok_Status, d.dok_StatusEx,
                        d.dok_WartBrutto, d.dok_WartNetto, d.dok_WartTwNetto, d.dok_WartMag,
+                       d.dok_Waluta, d.dok_WalutaKurs,
                        (d.dok_WartTwNetto - d.dok_WartMag) AS dok_PrognozowanyZysk,
                        d.dok_TerminRealizacji, d.dok_PrzetworzonoZKwZD,
                        fw.flw_IdFlagi as flg_Id, f.flg_Text
@@ -460,7 +751,7 @@ class Order extends SubiektObj
 
     protected function getPositionsByOrderId($id)
     {
-        $sql = "SELECT ob_Id, ob_Ilosc, ob_CenaNetto, ob_CenaBrutto, ob_WartNetto, ob_WartBrutto FROM dok_Pozycja
+        $sql = "SELECT ob_Id, ob_Ilosc, ob_CenaNetto, ob_CenaBrutto, ob_CenaWaluta, ob_VatProc, ob_WartNetto, ob_WartBrutto FROM dok_Pozycja
 			   WHERE ob_DokHanId = {$id}";
         $data = MSSql::getInstance()->query($sql);
         return $data;
@@ -481,6 +772,10 @@ class Order extends SubiektObj
             'id_flag' => $this->id_flag,
             'flag_txt' => $this->flag_txt,
             'amount' => $this->amount,
+            'currency' => $this->currency !== '' ? $this->currency : 'PLN',
+            'exchange_rate' => (float) $this->exchange_rate,
+            'amount_in_currency' => (float) $this->amount_in_currency,
+            'price_net_currency' => 'PLN',
             'projected_value' => $this->projected_value,
             'projected_profit' => $this->projected_profit,
             'sell_doc' => $this->selling_doc,
@@ -2206,7 +2501,7 @@ class Order extends SubiektObj
         }
 
         $rows = MSSql::getInstance()->query(
-            "SELECT d.dok_Id, d.dok_NrPelny, d.dok_NrPelnyOryg, d.dok_Status,
+            "SELECT d.dok_Id, d.dok_NrPelny, d.dok_NrPelnyOryg, d.dok_Status, d.dok_DoDokId,
                     d.dok_WartNetto, d.dok_WartBrutto
              FROM dok__Dokument d
              WHERE d.dok_Typ = 16 AND d.dok_Status >= 0
@@ -2216,6 +2511,36 @@ class Order extends SubiektObj
         );
 
         return is_array($rows) ? $rows : array();
+    }
+
+    /**
+     * ZK, które wolno zaktualizować przy ponownym order/add z tym samym numerem oryginału.
+     * Status 8 albo powiązane WZ to już zrealizowane zamówienie — kolejny add dostaje nowe ZK.
+     *
+     * @param array $rows
+     * @return array
+     */
+    public static function reusableExistingOrderRows(array $rows)
+    {
+        $reusable = array();
+        foreach ($rows as $row) {
+            $status = (int) ($row['dok_Status'] ?? -1);
+            $linkedId = (int) ($row['dok_DoDokId'] ?? 0);
+            if ($status === 8 || $linkedId > 0) {
+                continue;
+            }
+            $reusable[] = $row;
+        }
+        usort($reusable, function ($a, $b) {
+            $left = (int) ($a['dok_Id'] ?? 0);
+            $right = (int) ($b['dok_Id'] ?? 0);
+            if ($left === $right) {
+                return 0;
+            }
+            return ($left < $right) ? 1 : -1;
+        });
+
+        return $reusable;
     }
 
     /**
@@ -10838,8 +11163,26 @@ class Order extends SubiektObj
         : trim((string) ($this->reference ?? ''));
     if ($referenceForLookup !== '') {
         $existingByOryg = self::findOrderRowsByOriginalRefSql($referenceForLookup, (int) ($cust_data['gt_id'] ?? 0));
-        if (!empty($existingByOryg)) {
-            $primary = $existingByOryg[0];
+        $reusableByOryg = self::reusableExistingOrderRows($existingByOryg);
+        if (!empty($existingByOryg) && empty($reusableByOryg)) {
+            $skipped = array();
+            foreach ($existingByOryg as $row) {
+                $nr = trim((string) ($row['dok_NrPelny'] ?? ''));
+                if ($nr !== '') {
+                    $skipped[] = $nr . ' status=' . (int) ($row['dok_Status'] ?? 0);
+                }
+            }
+            Logger::getInstance()->log(
+                'api',
+                'add: reference=' . $referenceForLookup
+                    . ' jest już na zrealizowanym ZK (' . implode(', ', $skipped)
+                    . ') — tworzę nowe ZK',
+                __CLASS__ . '->' . __FUNCTION__,
+                __LINE__
+            );
+        }
+        if (!empty($reusableByOryg)) {
+            $primary = $reusableByOryg[0];
             $existingRef = trim((string) ($primary['dok_NrPelny'] ?? ''));
             if ($existingRef !== '' && $this->subiektGt->SuDokumentyManager->Istnieje($existingRef)) {
                 $this->orderGt = $this->subiektGt->SuDokumentyManager->Wczytaj($existingRef);
@@ -10848,12 +11191,12 @@ class Order extends SubiektObj
                 Logger::getInstance()->log(
                     'api',
                     'add: ZK już istnieje dla reference=' . $referenceForLookup . ' → ' . $this->order_ref
-                        . (count($existingByOryg) > 1 ? ', duplikatów=' . count($existingByOryg) : ''),
+                        . (count($reusableByOryg) > 1 ? ', duplikatów=' . count($reusableByOryg) : ''),
                     __CLASS__ . '->' . __FUNCTION__,
                     __LINE__
                 );
                 $dupRefs = array();
-                foreach ($existingByOryg as $row) {
+                foreach ($reusableByOryg as $row) {
                     $nr = trim((string) ($row['dok_NrPelny'] ?? ''));
                     if ($nr !== '') {
                         $dupRefs[] = $nr;
@@ -10872,6 +11215,7 @@ class Order extends SubiektObj
                         __CLASS__ . '->' . __FUNCTION__,
                         __LINE__
                     );
+                    $this->applyDocumentCurrency();
                     $this->syncPositionsWithProducts($products);
                     if (isset($this->orderDetail['comments'])) {
                         $this->comments = DocumentComments::prepareWinFromDetail(
@@ -10898,7 +11242,7 @@ class Order extends SubiektObj
                     'reservation' => (bool) $this->reservation,
                     'zk_status' => (int) $this->state,
                     'already_exists' => true,
-                    'duplicate_original_ref_count' => count($existingByOryg),
+                    'duplicate_original_ref_count' => count($reusableByOryg),
                     'duplicate_order_refs' => $dupRefs,
                 );
                 if ($appliedProducts) {
@@ -10906,7 +11250,7 @@ class Order extends SubiektObj
                     $result['positions_synced'] = true;
                 }
 
-                return $result;
+                return $this->appendCurrencyFields($result);
             }
         }
     }
@@ -10914,6 +11258,7 @@ class Order extends SubiektObj
     // Tworzenie zamówienia
     $this->orderGt = $this->subiektGt->SuDokumentyManager->DodajZK();
     $this->orderGt->KontrahentId = intval($cust_data['gt_id']);
+    $this->applyDocumentCurrency();
 
     foreach ($this->products as $p) {
         $add_position = $this->addPosition($p);
@@ -11014,7 +11359,7 @@ class Order extends SubiektObj
         $result['order_created'] = true;
     }
 
-    return $result;
+    return $this->appendCurrencyFields($result);
 }
 
 
@@ -11049,6 +11394,8 @@ class Order extends SubiektObj
 
         $productsCount = $products === null ? 'null' : count($products);
         Logger::getInstance()->log('api', 'update: products w data = ' . $productsCount . ', clear_all_positions = ' . ($clearAllPositions ? 'tak' : 'nie') . ($products !== null && count($products) > 0 ? ', pierwszy code=' . (isset($products[0]['code']) ? $products[0]['code'] : '?') : ''), __CLASS__ . '->' . __FUNCTION__, __LINE__);
+
+        $this->applyDocumentCurrency();
 
         // Usuń wszystkie pozycje: gdy products=[] LUB gdy zewnętrzna aplikacja wysłała clear_all_positions: true
         if ($clearAllPositions || ($products !== null && count($products) === 0)) {
@@ -11140,7 +11487,7 @@ class Order extends SubiektObj
             }
         }
 
-        return $result;
+        return $this->appendCurrencyFields($result);
     }
 
     public function getGt()
@@ -11190,6 +11537,8 @@ class Order extends SubiektObj
                         d.dok_NrPelny as order_ref,
                         d.dok_NrPelnyOryg as reference,
                         d.dok_WartBrutto as amount,
+                        d.dok_Waluta as currency,
+                        d.dok_WalutaKurs as exchange_rate,
                         d.dok_WartMag as projected_value,
                         (d.dok_WartTwNetto - d.dok_WartMag) as projected_profit,
                         d.dok_Status as state,
@@ -11225,6 +11574,11 @@ class Order extends SubiektObj
                 }
                 $row['comments'] = DocumentComments::mergeRowToUtf8($row, $this->cfg);
                 unset($row['comments_ext']);
+                $row = array_merge($row, $this->currencyListFields(
+                    $row['currency'] ?? 'PLN',
+                    $row['exchange_rate'] ?? 1,
+                    $row['amount'] ?? 0
+                ));
             }
             unset($row);
             
@@ -11262,6 +11616,8 @@ class Order extends SubiektObj
                         d.dok_NrPelny as order_ref,
                         d.dok_NrPelnyOryg as reference,
                         d.dok_WartBrutto as amount,
+                        d.dok_Waluta as currency,
+                        d.dok_WalutaKurs as exchange_rate,
                         d.dok_WartNetto as amount_net,
                         d.dok_WartVat as amount_vat,
                         d.dok_WartMag as projected_value,
@@ -11366,11 +11722,29 @@ class Order extends SubiektObj
                 
                 // Pobieramy pozycje zamówienia
                 $positions = $this->getPositionsByOrderId($row['dok_Id']);
+                $currencyFields = $this->currencyListFields(
+                    $row['currency'] ?? 'PLN',
+                    $row['exchange_rate'] ?? 1,
+                    $row['amount'] ?? 0
+                );
+                foreach ($positions as &$position) {
+                    $inCurrency = (float) ($position['ob_CenaWaluta'] ?? 0);
+                    if ($currencyFields['currency'] === 'PLN' || $inCurrency <= 0) {
+                        $inCurrency = (float) ($position['ob_CenaNetto'] ?? 0);
+                    }
+                    $position['price_pln'] = $position['ob_CenaNetto'] ?? null;
+                    $position['price_in_currency'] = $inCurrency;
+                }
+                unset($position);
                 
                 $order_data = [
                     'order_ref' => $order_ref,
                     'reference' => $row['reference'],
                     'amount' => $row['amount'],
+                    'currency' => $currencyFields['currency'],
+                    'exchange_rate' => $currencyFields['exchange_rate'],
+                    'amount_in_currency' => $currencyFields['amount_in_currency'],
+                    'price_net_currency' => 'PLN',
                     'amount_net' => $row['amount_net'],
                     'amount_vat' => $row['amount_vat'],
                     'projected_value' => $row['projected_value'],
